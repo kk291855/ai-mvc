@@ -4,7 +4,7 @@ import time
 import traceback
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +120,11 @@ async def get_task(task_id: str):
     task = await store.get(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
-    return task
+    # Exclude screenshot_base64 to keep the response small
+    data = task.model_dump()
+    if data.get("page_analysis"):
+        data["page_analysis"].pop("screenshot_base64", None)
+    return data
 
 
 @router.get("/tasks/{task_id}/testcases")
@@ -144,18 +148,34 @@ async def execute_task(task_id: str, body: ExecuteRequest, background_tasks: Bac
         test_cases = [tc for tc in test_cases if tc.test_id in body.test_ids]
 
     async def _exec():
+        # 清除旧消息缓冲，确保 ResultPage 只收到本次执行的消息
+        manager.clear_buffer(task_id)
         await store.update(task_id, status=TaskStatus.EXECUTING, test_results=[])
 
         async def push(msg):
             await _ws_send(task_id, msg)
 
-        results = await execute_tests(test_cases, task_id, push)
-        passed = sum(1 for r in results if r.status == "passed")
-        await store.update(task_id, test_results=results, status=TaskStatus.COMPLETED)
-        await push({
-            "type": "completed",
-            "summary": {"passed": passed, "failed": len(results) - passed, "total": len(results)},
-        })
+        await push({"type": "status", "status": "executing", "progress_pct": 5,
+                    "message": f"开始执行 {len(test_cases)} 个测试用例..."})
+
+        try:
+            results = await execute_tests(test_cases, task_id, push)
+            passed = sum(1 for r in results if r.status == "passed")
+            failed = len(results) - passed
+            await store.update(task_id, test_results=results, status=TaskStatus.COMPLETED)
+            await push({
+                "type": "completed",
+                "summary": {"passed": passed, "failed": failed, "total": len(results)},
+            })
+            await push({"type": "status", "status": "completed", "progress_pct": 100,
+                        "message": f"完成！通过 {passed}/{len(results)} 个测试"})
+        except Exception as e:
+            err = traceback.format_exc()
+            logger.error("执行任务失败 task_id=%s:\n%s", task_id, err)
+            await store.update(task_id, status=TaskStatus.FAILED, error=err)
+            await push({"type": "error", "message": f"执行出错: {e}"})
+            await push({"type": "status", "status": "failed", "progress_pct": 0,
+                        "message": f"失败: {e}"})
 
     background_tasks.add_task(_exec)
     return {"message": "Execution started", "task_id": task_id}

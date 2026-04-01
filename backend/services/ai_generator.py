@@ -1,4 +1,5 @@
 import json
+import re
 from typing import List
 
 from openai import AsyncOpenAI
@@ -7,40 +8,47 @@ from config import settings
 from models.page_analysis import PageAnalysis
 from models.test_case import TestCase, TestStep
 
-SYSTEM_PROMPT = """You are an expert QA automation engineer specializing in Playwright for Python.
-Your task is to generate comprehensive, executable Playwright test cases based on a structured analysis of a web page's DOM elements.
+SYSTEM_PROMPT = """你是一位专业的 QA 自动化工程师，擅长使用 Python Playwright 编写测试用例。
+你的任务是根据网页 DOM 结构的分析结果，生成完整、可执行的 Playwright 测试用例。
 
-## Output Requirements
-- Output ONLY a valid JSON array of test case objects. No markdown, no explanation, no code fences.
-- Each test case must have this exact structure:
+## 输出要求
+- 只输出一个合法的 JSON 数组，不要 markdown、不要代码块、不要任何解释文字。
+- 每个测试用例的结构如下：
   {
-    "test_id": "tc-<3 digit number>",
-    "name": "<descriptive test name in Chinese>",
+    "test_id": "tc-<3位数字>",
+    "name": "<中文测试名称>",
     "category": "<smoke|functional|edge_case>",
     "priority": <1|2|3>,
-    "description": "<what this test verifies in Chinese>",
-    "steps": [{"description": "<step in Chinese>", "code_line": "<single python statement>"}],
-    "full_code": "<complete async Python function as a single string>",
-    "estimated_duration_s": <integer seconds>
+    "description": "<中文描述：本用例验证什么>",
+    "steps": [{"description": "<中文步骤说明>", "code_line": "<单行 Python 语句>"}],
+    "full_code": "<完整的异步 Python 函数，单个字符串>",
+    "estimated_duration_s": <预计秒数（整数）>
   }
 
-## Code Requirements
-- Use Python async/await syntax with playwright.async_api
-- The function signature must be: async def test_<snake_case_name>(page):
-- Use page.locator() for element selection
-- Always start with await page.goto(url, wait_until='domcontentloaded')
-- Use expect(locator).to_be_visible() for assertions (import expect from playwright.async_api)
-- Add meaningful waits: await page.wait_for_load_state('networkidle') after navigation
-- Selector priority: data-testid > aria-label > name attribute > id > CSS selector
-- Do NOT import anything inside the function (imports are handled externally)
-- Keep each function self-contained and independent
+## 代码要求
+- 使用 Python async/await 语法，基于 playwright.async_api
+- 函数签名必须为：async def test_<英文下划线命名>(page):
+- 首行必须是：await page.goto(url, wait_until='domcontentloaded')
+- 导航后必须等待页面稳定：await page.wait_for_timeout(1500)
+- **必须使用链式调用，禁止把 locator 赋值给变量后再调用**
+  - ✓ 正确：await page.locator('#kw').fill('text', force=True)
+  - ✗ 错误：el = page.locator('#kw'); await el('text')
+- **所有 click/fill 都必须加 force=True 参数**
+  - ✓ await page.locator('#kw').fill('百度一下', force=True)
+  - ✓ await page.locator('#su').click(force=True)
+- 不要使用 wait_for_load_state，用 wait_for_timeout 替代
+- 断言使用 expect(page.locator(selector)).to_be_visible()
+- 选择器优先级：data-testid > aria-label > name 属性 > id > CSS 选择器
+- 函数内部不要 import（外部已处理）
+- 每个函数独立、互不依赖
+- **代码注释必须使用中文**
 
-## Test Categories
-1. smoke (priority 1): 1-2 tests — page loads, title check, key elements visible
-2. functional (priority 2): Tests for each form submission flow found
-3. edge_case (priority 3): Empty form submission, boundary conditions
+## 测试分类
+1. smoke（优先级 1）：1-2 个用例，验证页面能加载、关键元素可见
+2. functional（优先级 2）：对每个表单提交流程进行测试
+3. edge_case（优先级 3）：空表单提交、边界条件测试
 
-Generate 3-6 tests total. Output the JSON array only."""
+共生成 3-6 个测试用例，只输出 JSON 数组。"""
 
 
 def _build_user_prompt(analysis: PageAnalysis) -> str:
@@ -70,34 +78,35 @@ def _build_user_prompt(analysis: PageAnalysis) -> str:
         for el in analysis.links[:8]
     ]
 
-    return f"""Analyze this web page and generate Playwright tests:
+    return f"""请分析以下网页并生成 Playwright 测试用例：
 
-## Target URL
+## 目标 URL
 {analysis.url}
 
-## Page Title
+## 页面标题
 {analysis.title}
 
-## Page Description
-{analysis.meta_description or "Not available"}
+## 页面描述
+{analysis.meta_description or "暂无"}
 
-## Forms Found ({len(analysis.forms)} total)
+## 发现的表单（共 {len(analysis.forms)} 个）
 {json.dumps(forms_data, ensure_ascii=False, indent=2)}
 
-## Standalone Buttons ({len(analysis.buttons)} total)
+## 独立按钮（共 {len(analysis.buttons)} 个）
 {json.dumps(buttons_data, ensure_ascii=False, indent=2)}
 
-## Navigation Links ({len(analysis.links)} total)
+## 导航链接（共 {len(analysis.links)} 个）
 {json.dumps(links_data, ensure_ascii=False, indent=2)}
 
-## Instructions
-- Use {analysis.url!r} as the base URL for page.goto()
-- For login/register forms: test normal flow with placeholder values, and test empty submission
-- For search forms: use keyword "test"
-- Use the exact selectors provided above
-- Set all timeouts to 10000ms
+## 生成要求
+- page.goto() 使用 {analysis.url!r}
+- 登录/注册表单：测试正常流程（用占位值填写）+ 空表单提交
+- 搜索表单：使用关键词"测试"
+- 使用上方提供的精确选择器
+- 所有超时设为 10000ms
+- 代码注释全部用中文
 
-Generate the JSON array of test cases now:"""
+请输出 JSON 数组："""
 
 
 def _fix_json_string(s: str) -> str:
@@ -165,6 +174,41 @@ def _parse_response(raw: str) -> list:
     return objects
 
 
+# 已知不是 Locator 变量的标识符前缀（这些是合法的直接调用）
+_SAFE_CALL_PREFIXES = ('page', 'context', 'browser', 'expect', 'assert')
+
+
+def _fix_locator_callable(code: str) -> str:
+    """修复 AI 将 Locator 当函数调用的错误。
+    例如：await el('text')  →  await el.fill('text', force=True)
+         await el()         →  await el.click(force=True)
+    """
+    lines = code.splitlines()
+    fixed = []
+    for line in lines:
+        # 匹配 await <identifier>(<args>) 但排除已知安全前缀
+        m = re.match(
+            r'^(\s*)(await\s+)([a-zA-Z_]\w*)\s*\(([^)]*)\)(.*)',
+            line
+        )
+        if m:
+            indent, kw, name, args, tail = m.groups()
+            # 如果 name 是 page/context 等直接调用，不动
+            is_safe = any(name.startswith(p) for p in _SAFE_CALL_PREFIXES)
+            # 如果 name 已经是 x.method 形式（Attribute 调用），不动
+            # （这里 name 不含 '.'，所以只检查 is_safe）
+            if not is_safe:
+                args_stripped = args.strip()
+                if args_stripped:
+                    # 有参数 → 猜测是 fill
+                    line = f"{indent}await {name}.fill({args_stripped}, force=True){tail}"
+                else:
+                    # 无参数 → 猜测是 click
+                    line = f"{indent}await {name}.click(force=True){tail}"
+        fixed.append(line)
+    return '\n'.join(fixed)
+
+
 async def generate_tests(page_analysis: PageAnalysis) -> List[TestCase]:
     client = AsyncOpenAI(
         api_key=settings.anthropic_api_key,
@@ -193,6 +237,7 @@ async def generate_tests(page_analysis: PageAnalysis) -> List[TestCase]:
                 TestStep(description=s.get("description", ""), code_line=s.get("code_line", ""))
                 for s in item.get("steps", [])
             ]
+            full_code = _fix_locator_callable(item.get("full_code", ""))
             test_cases.append(TestCase(
                 test_id=item.get("test_id", f"tc-{i+1:03d}"),
                 name=item.get("name", f"测试 {i+1}"),
@@ -200,7 +245,7 @@ async def generate_tests(page_analysis: PageAnalysis) -> List[TestCase]:
                 priority=item.get("priority", 2),
                 description=item.get("description", ""),
                 steps=steps,
-                full_code=item.get("full_code", ""),
+                full_code=full_code,
                 estimated_duration_s=item.get("estimated_duration_s", 10),
             ))
         return test_cases

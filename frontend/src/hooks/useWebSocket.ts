@@ -19,7 +19,10 @@ export function useWebSocket(taskId: string | null) {
     setMessages([])
     setLastMessage(null)
 
+    let destroyed = false
+
     const connect = () => {
+      if (destroyed) return
       setConnectionState('connecting')
       const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
       const wsHost = window.location.hostname
@@ -51,7 +54,8 @@ export function useWebSocket(taskId: string | null) {
 
       ws.onclose = () => {
         setConnectionState('closed')
-        if (retryRef.current < 3 && taskIdRef.current === taskId) {
+        // 只有在组件仍然挂载时才重连，避免旧组件的关闭事件创建僵尸连接
+        if (!destroyed && retryRef.current < 3 && taskIdRef.current === taskId) {
           retryRef.current++
           setTimeout(connect, 1000 * retryRef.current)
         }
@@ -61,6 +65,7 @@ export function useWebSocket(taskId: string | null) {
     connect()
 
     return () => {
+      destroyed = true
       wsRef.current?.close()
     }
   }, [taskId])
