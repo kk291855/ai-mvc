@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# 环境变量（包含 API Key，不能提交）
+backend/.env
+
+# Playwright 截图输出
+backend/sandbox/screenshots/
+
+# Node.js
+frontend/node_modules/
+frontend/dist/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log
